@@ -1,0 +1,262 @@
+# AI-Powered Ambulance Dispatch and Routing System (Bengaluru)
+
+This document outlines the architecture, API specifications, data models, and suggested open-source libraries for a smart-city ambulance dispatch system for Bengaluru.
+
+## 1. Microservices Architecture Diagram
+  
+```mermaid
+graph TD
+    %% External Interfaces
+    A[Citizen App / Caller] -->|HTTPS/WS| CUB(citizen_ui_backend)
+    B[Feature Phones / Rural] -->|SMS/USSD| RSG(rural_sms_gateway)
+    C[108/102/1099 Call Center] -->|HTTPS| EI(emergency_ingest)
+
+    %% Core Services
+    CUB --> EI
+    RSG --> EI
+    
+    EI -->|Event Stream| DE(dispatch_engine)
+    
+    DE <-->|Get Live Capacity| HCS(hospital_capacity_service)
+    DE <-->|Get Optimal Route| RS(routing_service)
+    DE <-->|Get Fleet Status| FPM(fleet_positioning_ml)
+    
+    %% Databases & Message Queues
+    EI -.->|Kafka/Redpanda| MQ((Message Broker))
+    MQ -.-> FPM
+    
+    HCS --> HDB[(Hospital DB)]
+    FPM --> FDB[(Demand DB)]
+    DE --> DDB[(Dispatch DB)]
+    RS --> RDB[(Traffic/Map DB)]
+```
+
+### Service Descriptions
+*   **`emergency_ingest`**: The unified edge service for registering emergencies from human operators, IoT sensors, and downstream gateways.
+*   **`citizen_ui_backend`**: The Backend-For-Frontend (BFF) handling citizen mobile app requests, providing live tracking and status updates via WebSockets.
+*   **`rural_sms_gateway`**: Parses automated or offline SMS/USSD codes from rural areas and converts them into standard emergency payloads.
+*   **`dispatch_engine`**: The central orchestrator that applies business rules, ties an incident to an ambulance, and continuously monitors the dispatch lifecycle.
+*   **`hospital_capacity_service`**: Maintains real-time data on hospital resources (beds, ICUs, trauma centers).
+*   **`routing_service`**: Handles point-to-point pathfinding from ambulance to patient and patient to hospital using live traffic data.
+*   **`fleet_positioning_ml`**: Analyzes historical call density, major events, and weather to command idle ambulances to reposition for optimal coverage (Surge Prediction).
+
+---
+
+## 2. API Specifications (OpenAPI-Style)
+
+### Enums
+
+```json
+"CallType": {
+  "type": "string",
+  "enum": ["trauma", "cardiac", "neuro", "maternity", "general"]
+}
+
+"Priority": {
+  "type": "integer",
+  "enum": [1, 2, 3, 4],
+  "description": "1: Critical/Life-threatening, 2: Emergent, 3: Urgent, 4: Non-Urgent"
+}
+
+"AmbulanceType": {
+  "type": "string",
+  "enum": ["ALS", "BLS", "neonatal"]
+}
+```
+
+### Endpoints
+
+#### 1. `POST /emergency_call` (emergency_ingest)
+Creates a new emergency event in the system.
+**Request:**
+```json
+{
+  "caller_phone": "+919876543210",
+  "location": {
+    "lat": 12.9716,
+    "lng": 77.5946,
+    "address": "MG Road, Bengaluru"
+  },
+  "call_type": "trauma",
+  "priority": 1,
+  "patient_age": 45,
+  "notes": "Accident involving two-wheeler, severe bleeding."
+}
+```
+**Response (201 Created):**
+```json
+{
+  "call_id": "emc_982bdf10",
+  "status": "ingested",
+  "timestamp": "2026-04-06T00:15:00Z"
+}
+```
+
+#### 2. `GET /available_ambulances` (dispatch_engine / fleet_positioning_ml)
+Retrieves ambulances available within a requested radius.
+**Request:** `GET /available_ambulances?lat=12.9716&lng=77.5946&radius_km=5&type=ALS`
+**Response (200 OK):**
+```json
+{
+  "ambulances": [
+    {
+      "ambulance_id": "amb_KA01_1234",
+      "type": "ALS",
+      "current_location": {"lat": 12.9750, "lng": 77.6000},
+      "eta_minutes": 3.5,
+      "status": "idle"
+    }
+  ]
+}
+```
+
+#### 3. `POST /dispatch_request` (dispatch_engine)
+Assigns a specific emergency to an optimal ambulance and hospital.
+**Request:**
+```json
+{
+  "call_id": "emc_982bdf10",
+  "recommended_ambulance_type": "ALS"
+}
+```
+**Response (200 OK):**
+```json
+{
+  "dispatch_id": "dsp_7741abc",
+  "call_id": "emc_982bdf10",
+  "ambulance_id": "amb_KA01_1234",
+  "hospital_id": "hsp_NIMHANS_01",
+  "dispatch_status": "en_route_to_patient",
+  "estimated_arrival_patient": "2026-04-06T00:18:30Z"
+}
+```
+
+#### 4. `POST /hospital_match` (hospital_capacity_service)
+Finds the best-equipped hospital based on patient needs and proximity.
+**Request:**
+```json
+{
+  "location": {"lat": 12.9716, "lng": 77.5946},
+  "required_facilities": ["trauma", "blood_bank", "icu_ventilator"],
+  "radius_km": 10
+}
+```
+**Response (200 OK):**
+```json
+{
+  "matches": [
+    {
+      "hospital_id": "hsp_NIMHANS_01",
+      "name": "NIMHANS Trauma Centre",
+      "distance_km": 4.2,
+      "available_beds": {"trauma": 2, "icu_ventilator": 1}
+    }
+  ]
+}
+```
+
+#### 5. `POST /route` (routing_service)
+Calculates traffic-aware paths.
+**Request:**
+```json
+{
+  "origin": {"lat": 12.9750, "lng": 77.6000},
+  "destination": {"lat": 12.9716, "lng": 77.5946},
+  "priority_routing": true
+}
+```
+**Response (200 OK):**
+```json
+{
+  "route_id": "rt_9912",
+  "geometry": "encoded_polyline_here",
+  "distance_meters": 1200,
+  "duration_seconds": 210,
+  "traffic_conditions": "moderate"
+}
+```
+
+---
+
+## 3. Data Models (Tables/Entities)
+
+### `EmergencyCall`
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `call_id` | UUID (PK) | Unique identifier for the emergency event. |
+| `caller_phone` | String | Contact number. |
+| `call_type` | Enum | `trauma`, `cardiac`, `neuro`, `maternity`, `general`. |
+| `priority` | Integer | System inferred priority 1-4. |
+| `lat`, `lng` | Float/GeoPoint | Patient's exact location. |
+| `status` | String | `open`, `dispatched`, `resolved`, `cancelled`. |
+| `created_at` | Timestamp | Record creation time. |
+
+### `Ambulance`
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `ambulance_id` | String (PK) | e.g. License plate (KA-01-AB-1234). |
+| `fleet_operator` | String | `108`, `102`, `1099`, `Private`. |
+| `type` | Enum | `ALS`, `BLS`, `neonatal`. |
+| `current_lat`, `current_lng` | Float/GeoPoint | Last known position. |
+| `status` | String | `idle`, `en_route_patient`, `en_route_hospital`, `maintenance`. |
+| `base_station_id` | String | Default parking node. |
+
+### `Hospital`
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `hospital_id` | String (PK) | Unique hospital ID. |
+| `name` | String | e.g. "Victoria General". |
+| `lat`, `lng` | Float/GeoPoint | Location. |
+| `tier` | Integer | Infrastructure tier levels (1, 2, 3). |
+
+### `BedInventory`
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `inventory_id` | UUID (PK) | Record ID. |
+| `hospital_id` | String (FK) | Reference to Hospital. |
+| `category` | String | e.g. `icu`, `trauma`, `general`, `neonatal_icu`. |
+| `total_count` | Integer | Absolute total beds in category. |
+| `occupied_count` | Integer | Real-time occupied beds. |
+| `last_updated_at` | Timestamp | Useful for stale data flagging. |
+
+### `RoutingSession`
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `dispatch_id` | UUID (PK) | The dispatch event identifier. |
+| `call_id` | UUID (FK) | Reference to EmergencyCall. |
+| `ambulance_id` | String (FK)| Assigned ambulance. |
+| `target_hospital_id`| String (FK)| Destination hospital. |
+| `en_route_at` | Timestamp | Time when ambulance moved. |
+| `arrived_patient_at`| Timestamp | Time ambulance reached patient. |
+| `handed_over_at` | Timestamp | Time patient dropped at hospital. |
+
+### `PredictedDemand`
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `prediction_id` | UUID (PK) | Identifier. |
+| `zone_id` | String | Spatial hex/h3 index (e.g. Koramangala block). |
+| `time_window_start` | Timestamp | Forecast block start. |
+| `time_window_end` | Timestamp | Forecast block end. |
+| `predicted_probability`| Float | AI confidence score of severe surge. |
+| `recommended_fleet` | Integer | Number of ambulances to pre-position. |
+
+---
+
+## 4. Open-Source Libraries (Python)
+
+### A. Routing & Map Logistics
+*   **OSMnx**: Powerful Python package to download, model, project, build, and visualize complex street networks directly from OpenStreetMap data. Ideal for constructing the base routing graph for Bengaluru traffic.
+*   **NetworkX**: Pairs well with OSMnx for blazing-fast, in-memory graph algorithms (Dijkstra, A*). Provides reliable fallback routing capabilities offline.
+*   **Valhalla** (or **OSRM** via Python bindings): Open-source routing engines written in C++ that expose Python bindings. Excellent for providing real-time, traffic-aware turn-by-turn routing at scale.
+*   **H3 (Uber's Hexagonal Grids)**: Python library for global grid indexing. Crucial for partitioning Bengaluru into demand hexes, evaluating dispatch radiuses, and spatial hashing.
+
+### B. Machine Learning (Surge Prediction & Positioning)
+*   **Prophet (from Meta)**: Extremely robust for time-series forecasting. Perfect to predict hourly/daily emergency call volumes accounting for seasonality, Bengaluru weather context, and local holidays.
+*   **XGBoost / LightGBM**: Cutting-edge gradient boosting frameworks to predict incident severity and classify surges given multifaceted spatial features (traffic density, event status).
+*   **PyTorch / PyTorch Geometric**: Essential for building complex Spatio-Temporal Graph Convolutional Networks (STGCN). This enables the system to capture cascading traffic changes across the city graph for dynamic fleet rebalancing.
+*   **scikit-learn**: Useful for classic foundational ML, particularly spatial clustering algorithms (K-Means/DBSCAN) to identify dynamically recommended base station points from historical call point clouds.
+
+### C. Backend API Infrastructure
+*   **FastAPI**: The definitive framework for python microservices. Provides auto-generated OpenAPI (Swagger) specifications, async concurrency naturally suited for chat/event streams, and validates data via built-in Pydantic.
+*   **Pydantic**: Critical for defining exact system Data Transfer Objects (DTOs) and ensuring payloads strictly match models before ingestion.
+*   **Celery** (or **ARQ**): For task queues to run asynchronous long-lived jobs, e.g. ML inference batching or mass hospital capacity syncing.

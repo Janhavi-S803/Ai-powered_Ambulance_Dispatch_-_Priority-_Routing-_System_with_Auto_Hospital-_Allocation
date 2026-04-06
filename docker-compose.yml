@@ -1,0 +1,67 @@
+version: '3.8'
+
+services:
+  # 1. Primary API Gateway (FastAPI)
+  api-gateway:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - DATABASE_URL=postgresql://user:password@postgres:5432/ambulance_db
+    depends_on:
+      - postgres
+      - redis
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+    networks:
+      - ems-network
+
+  # 2. Worker for ML models / AI services (Celery)
+  worker:
+    build: .
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - DATABASE_URL=postgresql://user:password@postgres:5432/ambulance_db
+    depends_on:
+      - redis
+      - postgres
+    command: celery -A worker.celery_app worker --loglevel=info
+    networks:
+      - ems-network
+
+  # 3. Message Broker & In-Memory Cache (Redis)
+  redis:
+    image: redis:alpine
+    ports:
+      - "6379:6379"
+    networks:
+      - ems-network
+
+  # 4. Relational Database (Telemetry, Audits, Logs)
+  postgres:
+    image: postgres:14-alpine
+    environment:
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: ambulance_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - ems-network
+
+  # 5. Mock Traffic API (Simulating external Google Maps / TomTom APIs)
+  mock-traffic-api:
+    image: wiremock/wiremock:latest
+    ports:
+      - "8080:8080"
+    networks:
+      - ems-network
+
+volumes:
+  postgres_data:
+
+networks:
+  ems-network:
+    driver: bridge
